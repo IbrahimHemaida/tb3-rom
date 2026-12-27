@@ -87,8 +87,25 @@ jobs:
             echo 'BOARD_CACHEIMAGE_PARTITION_SIZE := 134217728'
           } > "$D/partitions.mk"
           bash "$D/patches/apply.sh"
-          # Drop git history to free disk space
+          # Fetch the real files behind Git LFS pointers (WebView is one of them)
           cd "$W/src"
+          command -v git-lfs >/dev/null || { sudo apt-get update -q; sudo apt-get install -y -q git-lfs; }
+          git lfs install --skip-repo
+          P=external/chromium-webview/prebuilt/arm
+          is_real() { [ "$(head -c 2 "$P/webview.apk")" = PK ]; }
+          for i in 1 2 3; do
+            is_real && break
+            (cd "$P" && timeout 300 git lfs pull) || true
+            is_real && break
+            (cd "$P" && timeout 300 git -c lfs.url=https://github.com/LineageOS/android_external_chromium-webview_prebuilt_arm.git/info/lfs lfs pull) || true
+            is_real || sleep 20
+          done
+          is_real || { echo "::error::WebView could not be downloaded."; exit 1; }
+          echo "WebView OK: $(stat -c %s "$P/webview.apk") bytes"
+          # Report any other pointer file that is still not the real file
+          grep -rlIs --exclude-dir=.git --exclude-dir=.repo --include='*.apk' --include='*.jar' --include='*.so' --include='*.a' --include='*.zip' --include='*.gz' \
+            '^version https://git-lfs' . | sed 's/^/LFS pointer left: /' || true
+          # Drop git history to free disk space
           rm -rf .repo
           find . -name .git -prune -exec rm -rf {} +
           df -h "$W"
@@ -121,7 +138,24 @@ jobs:
           prebuilts/misc/linux-x86/ccache/ccache -M 6G
           source build/envsetup.sh
           lunch lineage_TB3710I-userdebug || exit 1
-          make -j"$(nproc)" bacon
+          J=$(nproc)
+          # Keep going after an error, so that one run reports every problem
+          export NINJA_ARGS="-k 0"
+          make -j$J libcutils || exit 1
+          # Stage 1: tablet-specific and risky parts first
+          T=""
+          for t in libxlog libmtkabi libgralloc_extra libion_mtk libui_ext libgui_ext guiext-server libmtk_drvb \
+            kpoc_charger libshowlogo power.mt6580 lights.mt6580 libnvramagentclient libcamera_client_mtk \
+            libblisrc libblisrc32 libtinycompress libbt-vendor libhealthd.mt6580 wpa_supplicant hostapd \
+            libstagefright libmediaplayerservice mediaserver mediacodec surfaceflinger audio.a2dp.default \
+            webview init recoveryimage bootimage; do
+            if grep -q "^build $t: phony" out/build-lineage_TB3710I.ninja; then T="$T $t"; else echo "stage 1: $t is not a target"; fi
+          done
+          echo "STAGE 1:$T"
+          [ -n "$T" ] || { echo "STAGE 1 FAILED: no targets found"; exit 4; }
+          make -j$J $T || { echo "STAGE 1 FAILED"; exit 3; }
+          echo "STAGE 1 OK"
+          make -j$J bacon
           EOF
           # Stop before the 6 hour limit so the cache can still be saved
           LEFT=$(( 330 - ( $(date +%s) - T0 ) / 60 ))
@@ -134,7 +168,9 @@ jobs:
             tail -c 300 "$W/logs/build.log" | tr '\r' '\n' | tail -1
           done
           RC=0; wait $P || RC=$?
-          tail -80 "$W/logs/build.log"
+          tail -40 "$W/logs/build.log"
+          echo "================ ERRORS ================"
+          grep -nE '^FAILED|(fatal )?error:|STAGE 1|is not a target|undefined reference|No rule to make' "$W/logs/build.log" | grep -v 'vendor/cmsdk/' | cut -c1-300 | tail -80 || true
           df -h "$W"
           if [ "$RC" = 124 ]; then echo "::error::Time ran out. Run the workflow again; it continues faster from the cache."; fi
           exit $RC
