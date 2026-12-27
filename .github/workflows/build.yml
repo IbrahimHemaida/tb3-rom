@@ -1,0 +1,179 @@
+name: Build TB3-710I ROM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rom-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    env:
+      ROM_PASSWORD: ${{ secrets.ROM_PASSWORD }}
+    steps:
+      - name: Check the password secret
+        run: |
+          echo "T0=$(date +%s)" >> "$GITHUB_ENV"
+          if [ ${#ROM_PASSWORD} -lt 12 ]; then
+            echo "::error::Add a repository secret named ROM_PASSWORD with at least 12 characters."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+
+      - name: Free disk space and choose the work folder
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /usr/local/share/boost
+          docker system prune -af >/dev/null || true
+          BASE=/
+          if mountpoint -q /mnt; then
+            [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ] && BASE=/mnt/
+          fi
+          sudo mkdir -p "${BASE}rom"
+          sudo chown "$USER" "${BASE}rom"
+          echo "W=${BASE}rom" >> "$GITHUB_ENV"
+          df -h / "${BASE}rom"; nproc; free -g
+          FREE=$(df --output=avail -BG "${BASE}rom" | tail -1 | tr -dc 0-9)
+          if [ "$FREE" -lt 60 ]; then echo "::error::Only ${FREE} GB free, not enough."; exit 1; fi
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
+      - name: Download LineageOS 14.1 source
+        run: |
+          mkdir -p "$W/bin" "$W/src"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$W/bin/repo"
+          chmod +x "$W/bin/repo"
+          git config --global user.name builder
+          git config --global user.email builder@localhost
+          git config --global color.ui false
+          cd "$W/src"
+          "$W/bin/repo" init -q -u https://github.com/LineageOS/android.git -b cm-14.1 --depth=1 \
+            -g default,-darwin,-mips,-notdefault </dev/null
+          ok=0
+          for i in 1 2 3 4; do
+            if "$W/bin/repo" sync -q -c -j4 --no-tags --no-clone-bundle --force-sync; then ok=1; break; fi
+            echo "sync attempt $i failed, retrying"; sleep 60
+          done
+          [ "$ok" = 1 ] || { echo "::error::Source download failed."; exit 1; }
+          du -sh .repo; df -h "$W"
+
+      - name: Add the TB3-710I files
+        run: |
+          mkdir -p "$W/kit"
+          unzip -q TB3-710I_LineageOS14_build_kit.zip -d "$W/kit"
+          mkdir -p "$W/src/device/lenovo" "$W/src/vendor/lenovo"
+          cp -r "$W/kit/device/TB3710I" "$W/src/device/lenovo/TB3710I"
+          D="$W/src/device/lenovo/TB3710I"
+          git clone -q --depth 1 https://github.com/testandroidtests/lenovo_tb3-710i_dump "$W/dump"
+          python3 "$W/kit/tools/extract_vendor.py" "$W/dump/system" "$W/dump/boot.img" "$D" "$W/src/vendor/lenovo/TB3710I"
+          rm -rf "$W/dump"
+          # PROVISIONAL sizes. They must be checked against the tablet's own dump before flashing.
+          {
+            echo 'BOARD_BOOTIMAGE_PARTITION_SIZE := 16777216'
+            echo 'BOARD_RECOVERYIMAGE_PARTITION_SIZE := 16777216'
+            echo 'BOARD_SYSTEMIMAGE_PARTITION_SIZE := 1610612736'
+            echo 'BOARD_CACHEIMAGE_PARTITION_SIZE := 134217728'
+          } > "$D/partitions.mk"
+          bash "$D/patches/apply.sh"
+          # Drop git history to free disk space
+          cd "$W/src"
+          rm -rf .repo
+          find . -name .git -prune -exec rm -rf {} +
+          df -h "$W"
+
+      - name: Prepare the Ubuntu 18.04 build container
+        run: |
+          cat > "$W/Dockerfile" <<'EOF'
+          FROM ubuntu:18.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates ccache curl flex g++-multilib gcc-multilib git gnupg gperf \
+            imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5-dev libssl-dev \
+            libxml2 libxml2-utils lsof lzop m4 openjdk-8-jdk pngcrush procps python python3 rsync schedtool \
+            squashfs-tools unzip xsltproc zip zlib1g-dev
+          RUN sed -i 's/TLSv1, TLSv1.1, //' /etc/java-8-openjdk/security/java.security
+          ARG U
+          RUN useradd -m -u $U builder
+          USER builder
+          EOF
+          docker build -q --build-arg U="$(id -u)" -t los14 -f "$W/Dockerfile" "$W/bin"
+
+      - name: Build
+        run: |
+          mkdir -p ccache "$W/logs"
+          cat > "$W/build.sh" <<'EOF'
+          set -o pipefail
+          export LC_ALL=C USER=builder USE_CCACHE=1 CCACHE_DIR=/ccache
+          export ANDROID_JACK_VM_ARGS="-Dfile.encoding=UTF-8 -XX:+TieredCompilation -Xmx5g"
+          cd /src
+          prebuilts/misc/linux-x86/ccache/ccache -M 6G
+          source build/envsetup.sh
+          lunch lineage_TB3710I-userdebug || exit 1
+          make -j"$(nproc)" bacon
+          EOF
+          # Stop before the 6 hour limit so the cache can still be saved
+          LEFT=$(( 330 - ( $(date +%s) - T0 ) / 60 ))
+          echo "Build time limit: $LEFT minutes"
+          docker run --name rom --init -v "$W/src:/src" -v "$PWD/ccache:/ccache" -v "$W/build.sh:/build.sh:ro" los14 \
+            timeout -k 60 "${LEFT}m" bash /build.sh > "$W/logs/build.log" 2>&1 &
+          P=$!
+          while kill -0 $P 2>/dev/null; do
+            sleep 60
+            tail -c 300 "$W/logs/build.log" | tr '\r' '\n' | tail -1
+          done
+          RC=0; wait $P || RC=$?
+          tail -80 "$W/logs/build.log"
+          df -h "$W"
+          if [ "$RC" = 124 ]; then echo "::error::Time ran out. Run the workflow again; it continues faster from the cache."; fi
+          exit $RC
+
+      - name: Save compiler cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Encrypt the ROM
+        run: |
+          O="$W/src/out/target/product/TB3710I"
+          mkdir -p "$W/rom_out" result
+          cp "$O"/lineage-14.1-*.zip "$O/boot.img" "$O/recovery.img" "$W/rom_out/"
+          cat > "$W/rom_out/README.txt" <<'EOF'
+          TB3-710I LineageOS 14.1 TEST BUILD
+          STATUS: COMPILED, UNTESTED. Uses S000031 vendor files and PROVISIONAL partition sizes.
+          DO NOT FLASH before a verified dump of the tablet, including nvram, exists.
+          EOF
+          (cd "$W/rom_out" && sha256sum * | tee SHA256SUMS.txt)
+          command -v 7z >/dev/null || { sudo apt-get update -q; sudo apt-get install -y -q p7zip-full; }
+          (cd "$W/rom_out" && 7z a -p"$ROM_PASSWORD" -mhe=on -mx=1 "$GITHUB_WORKSPACE/result/TB3-710I_ROM_TEST.7z" . >/dev/null)
+          ls -la result
+
+      - name: Upload the ROM
+        uses: actions/upload-artifact@v6
+        with:
+          name: TB3-710I_ROM_TEST
+          path: result/
+          retention-days: 7
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log
+          path: ${{ env.W }}/logs/build.log
+          if-no-files-found: ignore
+          retention-days: 7
